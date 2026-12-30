@@ -12,6 +12,19 @@ Selection (cap 250, in priority order):
            pushed within the last 180 days (skipped without a token).
 Official packages sharing anomalyco/blood and watchlist entries are excluded.
 
+Two reporting modes (samansalari's suggestion, anomalyco/blood#4790):
+  as-shipped    - published lockfile untouched; dependency-resolution
+                  failures reported separately from compiler rejections
+                  (failure_stage + reached_source_check).
+  upgrade-trial - disposable checkout: `blood pkg update`, lockfile diff
+                  recorded, then blood check + blood test (+ blood build
+                  for binary entry points). A second verdict; it never
+                  overwrites the as-shipped one. Run for Tier A and for
+                  as-shipped dependency-resolution failures.
+Observations are retained keyed by (repo, head_sha, blood_version,
+command, subdir, probe_runner, lockfile_state) per lestercrafton's
+schema suggestion: one scope's conclusion never overwrites another's.
+
 Usage:
   probe_compat.py --select [--limit 250]          # print selected repos JSON
   probe_compat.py --shard 0/10 --out shard.yaml   # probe one shard
@@ -20,7 +33,7 @@ Usage:
 Env: BLOOD_BIN (default: blood), BLOOD_VERSION (default 0.0.26),
      GITHUB_TOKEN for Tier C API filtering, RUN_URL for provenance.
 """
-import argparse, concurrent.futures, datetime, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
+import argparse, concurrent.futures, datetime, difflib, json, os, platform, re, shutil, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 import yaml
 
@@ -83,10 +96,41 @@ def classify_error(detail, verdict=""):
         cat = "typecheck-failed" if verdict == "fail" else "unknown"
     return cat, ERROR_CATEGORIES[cat]
 
+FAILURE_STAGES = {
+    "lock-version-mismatch": "dependency-resolution",
+    "dependency-conflict": "dependency-resolution",
+    "dependency-fetch-failed": "dependency-resolution",
+    "workspace-config": "dependency-resolution",
+    "typecheck-failed": "compiler",
+    "no-package-blood": "manifest",
+    "no-blood-source": "manifest",
+    "repo-unavailable": "manifest",
+    "subdir-selection": "probe",
+    "clone-failed": "probe",
+    "timeout": "probe",
+    "unknown": "compiler",
+}
+
+def observation_key(rec):
+    """lestercrafton schema: retain observations per scope; a verdict
+    from one (command, subdir, lockfile_state, ...) never overwrites
+    another's."""
+    return (rec.get("repo", "").lower(), rec.get("head_sha", ""),
+            rec.get("blood_version", ""), rec.get("command", "blood check"),
+            rec.get("subdir", ""), rec.get("probe_runner", ""),
+            rec.get("lockfile_state", "unknown"))
+
 def annotate(rec, current_version):
     """Root-cause fields + freshness tier on every record. A verdict
     measured on an older Blood than current is stale, never presented
     as current; subdir verdicts carry their scope."""
+    rec.setdefault("command", "blood check")
+    rec.setdefault("mode", "as-shipped")
+    # Legacy/Akash records predate these fields: unknown/null, never
+    # invented. Own probe records always fill real values.
+    rec.setdefault("lockfile_state", "unknown")
+    rec.setdefault("os_arch", "unknown")
+    rec.setdefault("executed_test_count", None)
     rec["stale"] = rec.get("blood_version") != current_version
     rec["scope"] = f"subdir:{rec['subdir']}" if rec.get("subdir") else "repo-root"
     if rec.get("verdict") == "pass":
@@ -102,6 +146,20 @@ def annotate(rec, current_version):
                 "no-package-blood", "no-blood-source", "repo-unavailable"):
             rec["verdict"] = "fail"
         rec["error_category"], rec["suggested_fix"] = cat, fix
+    # samansalari fields: did the compiler actually reach source
+    # checking, and at which stage did it fail? Dependency-resolution
+    # failures are reported separately from compiler rejections.
+    if rec.get("verdict") == "pass":
+        rec["reached_source_check"] = True
+        rec.pop("failure_stage", None)
+    else:
+        cat = rec.get("error_category", "unknown")
+        rec["failure_stage"] = FAILURE_STAGES.get(cat, "compiler")
+        if "reached_source_check" not in rec:
+            text = (rec.get("error_head") or "") + " " + (rec.get("detail") or "")
+            rec["reached_source_check"] = cat == "typecheck-failed" or (
+                cat == "unknown" and bool(re.search(
+                    r"\.blood|refused|rejected|unbound", text)))
     return rec
 
 
@@ -231,10 +289,92 @@ def _check(blood_bin, check_dir, env):
     return None, f"blood check timed out after extended retry (360s)", 360
 
 
-def probe(full, blood_bin, version):
+def _run(blood_bin, args, cwd, env, budget):
+    try:
+        r = subprocess.run([blood_bin] + args, cwd=cwd, env=env,
+                           capture_output=True, text=True, timeout=budget)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return None, f"blood {' '.join(args)} timed out ({budget}s)"
+
+def upgrade_trial(base, dest, check_dir, blood_bin, version, env, td):
+    """Second verdict (samansalari, anomalyco/blood#4790): disposable
+    checkout, refresh dependencies, record the lockfile diff, then
+    blood check + blood test (+ blood build for binary entries).
+    Never overwrites the as-shipped verdict."""
+    rec = dict(base)
+    rec.pop("error_category", None); rec.pop("suggested_fix", None)
+    rec.pop("failure_stage", None); rec.pop("reached_source_check", None)
+    rec.update(mode="upgrade-trial", executed_test_count=None,
+               checked_at=datetime.datetime.now(datetime.timezone.utc)
+               .strftime("%Y-%m-%dT%H:%M:%SZ"))
+    lock = check_dir / "package.lock"
+    before = lock.read_text(encoding="utf-8", errors="replace") if lock.exists() else ""
+    code, out = _run(blood_bin, ["pkg", "update"], check_dir, env, 240)
+    after = lock.read_text(encoding="utf-8", errors="replace") if lock.exists() else ""
+    diff = list(difflib.unified_diff(before.splitlines(), after.splitlines(),
+                                     "package.lock (as shipped)",
+                                     "package.lock (regenerated)", lineterm=""))
+    rec["lockfile_state"] = "regenerated" if lock.exists() else "none"
+    rec["lockfile_diff_lines"] = len(diff)
+    rec["lockfile_diff"] = "\n".join(diff)[:3000]
+    if code is None or code != 0:
+        lines = [l for l in out.splitlines() if l.strip()]
+        rec.update(command="blood pkg update", verdict="error" if code is None else "fail",
+                   detail=(lines[-1][:200] if lines else f"exit {code}"),
+                   error_head="\n".join(lines[:6])[:600],
+                   reached_source_check=False)
+        return annotate(rec, version)
+    manifest = check_dir / "package.blood"
+    has_entry = manifest.exists() and bool(re.search(
+        r"^\s*entry\s*:", manifest.read_text(encoding="utf-8", errors="replace"), re.M))
+    rec["command"] = "blood check + blood test" + (" + blood build" if has_entry else "")
+    code, out, _ = _check(blood_bin, check_dir, env)
+    lines = [l for l in out.splitlines() if l.strip()]
+    if code is None or code != 0:
+        rec.update(verdict="error" if code is None else "fail",
+                   detail=(lines[-1][:200] if lines else f"exit {code}"),
+                   error_head="\n".join(lines[:6])[:600])
+        return annotate(rec, version)
+    rec["reached_source_check"] = True
+    code, out = _run(blood_bin, ["test"], check_dir, env, 300)
+    m = re.search(r"executed=(\d+)", out)
+    rec["executed_test_count"] = int(m.group(1)) if m else None
+    lines = [l for l in out.splitlines() if l.strip()]
+    if code is None or code != 0:
+        rec.update(verdict="error" if code is None else "fail",
+                   detail="blood test: " + (lines[-1][:180] if lines else f"exit {code}"),
+                   error_head="\n".join(lines[:6])[:600])
+        if code:
+            rec["error_category"] = "typecheck-failed"
+        return annotate(rec, version)
+    rec["build"] = "not-applicable"
+    if has_entry:
+        code, out = _run(blood_bin, ["build", "-o", str(Path(td) / "trial-bin")],
+                         check_dir, env, 300)
+        rec["build"] = "pass" if code == 0 else "fail"
+        if code != 0:
+            lines = [l for l in out.splitlines() if l.strip()]
+            rec.update(verdict="error" if code is None else "fail",
+                       detail="blood build: " + (lines[-1][:180] if lines else f"exit {code}"),
+                       error_head="\n".join(lines[:6])[:600])
+            if code:
+                rec["error_category"] = "typecheck-failed"
+            return annotate(rec, version)
+    rec.update(verdict="pass", error_head="",
+               detail=f"upgrade trial pass (check+test"
+                      f"{'+build' if has_entry else ''}, "
+                      f"executed={rec['executed_test_count']})")
+    return annotate(rec, version)
+
+def probe(full, blood_bin, version, tier=""):
+    """Returns [as-shipped] or [as-shipped, upgrade-trial]."""
     rec = {"repo": full, "source": OWN_SOURCE,
            "probe_runner": "monikalnbo/awesome-blood probe.yml",
-           "blood_version": version,
+           "blood_version": version, "command": "blood check",
+           "mode": "as-shipped", "lockfile_state": "none",
+           "os_arch": f"{platform.system().lower()}-{platform.machine()}",
+           "executed_test_count": None, "reached_source_check": False,
            "checked_at": datetime.datetime.now(datetime.timezone.utc)
            .strftime("%Y-%m-%dT%H:%M:%SZ"),
            "run_url": os.environ.get("RUN_URL", "")}
@@ -246,26 +386,21 @@ def probe(full, blood_bin, version):
         if err:
             rec.update(verdict="error" if err.startswith("clone failed") else "fail",
                        head_sha="", detail=err)
-            return annotate(rec, version)
+            return [annotate(rec, version)]
         rev = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
                              capture_output=True, text=True)
         sha = rev.stdout.strip() if rev.returncode == 0 else ""
         rec["head_sha"] = sha
         if not sha:
             rec.update(verdict="fail", detail="empty repository (no commits)")
-            return annotate(rec, version)
+            return [annotate(rec, version)]
         manifests = sorted(dest.rglob("package.blood"),
                              key=lambda x: len(x.parts))
         rec["has_package_blood"] = bool(manifests)
         if not any(dest.rglob("*.blood")):
             rec.update(verdict="fail", subdir="",
                        detail="no .blood files in tree")
-            return annotate(rec, version)
-        # Candidate check dirs: root first when it has a manifest, else
-        # shallowest package dirs. If the first choice fails only
-        # because of directory selection (no manifest / not a workspace
-        # member), fix the selection and re-measure in the next dir
-        # instead of recording a foggy error.
+            return [annotate(rec, version)]
         candidates = []
         if (dest / "package.blood").exists():
             candidates.append(dest)
@@ -279,33 +414,48 @@ def probe(full, blood_bin, version):
         for idx, check_dir in enumerate(candidates[:5]):
             rec["subdir"] = "" if check_dir == dest else \
                 str(check_dir.relative_to(dest))
+            # As shipped: published lockfile untouched.
+            rec["lockfile_state"] = "original" if (check_dir / "package.lock").exists() else "none"
             code, out, budget = _check(blood_bin, check_dir, env)
             if code is None:
                 rec.update(verdict="error", detail=out)
-                return annotate(rec, version)
+                return [annotate(rec, version)]
             lines = [l for l in out.splitlines() if l.strip()]
             rec["detail"] = lines[-1][:200] if lines else f"exit {code}"
             rec["error_head"] = "\n".join(lines[:6])[:600] if code else ""
             if code == 0:
                 rec["verdict"] = "pass"
+                rec["reached_source_check"] = True
                 if idx:
                     rec["detail"] = f"pass after subdir re-selection ({rec['subdir']})"
-                return annotate(rec, version)
-            cat, _ = classify_error(out, "fail")
-            if cat in ("no-package-blood", "subdir-selection") \
-                    and idx + 1 < len(candidates[:5]):
-                continue  # fix selection, re-measure
-            rec["verdict"] = "fail"
-            return annotate(rec, version)
-    return annotate(rec, version)
+            else:
+                cat, _ = classify_error(out, "fail")
+                if cat in ("no-package-blood", "subdir-selection") \
+                        and idx + 1 < len(candidates[:5]):
+                    continue  # fix selection, re-measure
+                rec["verdict"] = "fail"
+            shipped = annotate(dict(rec), version)
+            records = [shipped]
+            # Upgrade trial: Tier A always; others when as-shipped died
+            # in dependency resolution (the question the trial answers).
+            if (check_dir / "package.blood").exists() and (
+                    tier.startswith("A") or not tier
+                    or shipped.get("failure_stage") == "dependency-resolution"):
+                records.append(upgrade_trial(
+                    shipped, dest, check_dir, blood_bin, version, env, td))
+            return records
+    return [annotate(rec, version)]
 
 
 def merge_records(existing, new):
-    """Real pass/fail beats infra-error/skip/error regardless of age;
-    between two real verdicts the newer checked_at wins."""
-    out = {r["repo"].lower(): r for r in existing}
+    """Observations retained per lestercrafton key: real pass/fail
+    beats infra-error/skip/error regardless of age within one key;
+    between two real verdicts the newer checked_at wins. A different
+    scope (command/subdir/lockfile_state/...) is a different
+    observation and never overwrites."""
+    out = {observation_key(r): r for r in existing}
     for r in new:
-        k = r["repo"].lower(); old = out.get(k)
+        k = observation_key(r); old = out.get(k)
         if old is None:
             out[k] = r
         elif r.get("verdict") in REAL and old.get("verdict") not in REAL:
@@ -334,6 +484,9 @@ def akash_records(src=AKASH_FEED):
                     "run_url": r.get("run_url", ""),
                     "head_sha": r.get("head_sha", ""),
                     "subdir": r.get("subdir", ""),
+                    "command": "blood check", "mode": "as-shipped",
+                    "lockfile_state": "unknown", "os_arch": "unknown",
+                    "executed_test_count": None,
                     "verdict": r.get("status", "error"),
                     "detail": (r.get("summary") or "")[:200],
                     "error_head": (r.get("error_head") or "")[:600]})
@@ -347,7 +500,10 @@ def dump(records, out, version):
         r.setdefault("source", OWN_SOURCE)
         r.setdefault("probe_runner", "monikalnbo/awesome-blood probe.yml")
     records = sorted(records, key=lambda r: r["repo"].lower())
-    doc = {"blood_version": version, "probe": "blood check (exit 0 = pass)",
+    doc = {"blood_version": version,
+           "probe": "as-shipped blood check + upgrade-trial (pkg update, check, test, build)",
+           "observation_key": ["repo", "head_sha", "blood_version", "command",
+                               "subdir", "probe_runner", "lockfile_state"],
            "sources": [OWN_SOURCE, AKASH_SOURCE],
            "selection_cap": 250, "total_probed": len(records),
            "results": records}
@@ -410,7 +566,7 @@ def main():
         dump(records, a.out, version)
         return 0
     if a.probe:
-        dump([probe(f, blood_bin, version) for f in a.probe], a.out, version)
+        dump([r for f in a.probe for r in probe(f, blood_bin, version)], a.out, version)
         return 0
     if a.selection:
         picked = json.loads(Path(a.selection).read_text(encoding="utf-8"))
@@ -428,10 +584,10 @@ def main():
         print(f"shard {i}/{n}: {len(mine)} repos")
         records = []
         for p in mine:
-            r = probe(p["repo"], blood_bin, version)
-            r["tier"] = p["tier"]
-            records.append(r)
-            print(f"  {r['verdict']:5} {p['repo']}")
+            for r in probe(p["repo"], blood_bin, version, p["tier"]):
+                r["tier"] = p["tier"]
+                records.append(r)
+                print(f"  {r['verdict']:5} {p['repo']} [{r.get('mode')}]")
         dump(records, a.out, version)
         return 0
     ap.print_help()

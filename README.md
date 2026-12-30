@@ -153,6 +153,25 @@ selection comes from the full index (not a hand-maintained list)
 with a mandatory tier. Per-project report pages and badges are a
 planned next step, not shipped half-built.
 
+Two reporting modes, adopted from samansalari's suggestion in
+[anomalyco/blood#4790](https://github.com/anomalyco/blood/issues/4790):
+**as-shipped** runs the published lockfile unchanged and reports
+dependency-resolution failures separately from compiler rejections
+(`failure_stage`, `reached_source_check` — whether the compiler
+actually reached source checking); **upgrade-trial** uses a disposable
+checkout, refreshes dependencies with `blood pkg update`, records the
+lockfile diff, then runs `blood check` + `blood test` (plus
+`blood build` for binary entry points), reported as a second verdict
+that never overwrites the as-shipped one (run for Tier A and for
+as-shipped dependency-resolution failures). Records carry
+`lockfile_state` (original/regenerated/none), `os_arch` and
+`executed_test_count` (null when unmeasured, never invented).
+Observations are retained keyed by (repo, head SHA, Blood version,
+command, subdir, probe runner, lockfile state) per lestercrafton's
+schema suggestion, so one scope's conclusion never overwrites
+another's; rows above display the latest applicable as-shipped
+verdict.
+
 ## Official resources
 
 - [anomalyco/blood](https://github.com/anomalyco/blood) — The Blood language: compiler, standard library, first-party packages.

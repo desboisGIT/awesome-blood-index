@@ -107,6 +107,38 @@ def main() -> int:
             expect_scope = f"subdir:{r['subdir']}" if r.get("subdir") else "repo-root"
             if r.get("scope") != expect_scope:
                 errors.append(f"compat {r.get('repo')}: scope {r.get('scope')!r} != {expect_scope!r}")
+            # samansalari fields (#4790): lockfile state, whether the
+            # compiler reached source checking, OS/arch, executed test
+            # count (null when unmeasured, never invented). Legacy and
+            # Akash-feed records carry unknown/null honestly.
+            if r.get("lockfile_state") not in ("original", "regenerated", "none", "unknown"):
+                errors.append(f"compat {r.get('repo')}: bad lockfile_state {r.get('lockfile_state')!r}")
+            if r.get("mode") not in ("as-shipped", "upgrade-trial"):
+                errors.append(f"compat {r.get('repo')}: bad mode {r.get('mode')!r}")
+            if r.get("mode") == "upgrade-trial" and r.get("lockfile_state") not in ("regenerated", "none"):
+                errors.append(f"compat {r.get('repo')}: upgrade-trial lockfile_state must be regenerated/none")
+            if not isinstance(r.get("reached_source_check"), bool):
+                errors.append(f"compat {r.get('repo')}: reached_source_check must be bool")
+            if r.get("verdict") == "pass" and r.get("reached_source_check") is not True:
+                errors.append(f"compat {r.get('repo')}: pass without reached_source_check")
+            if not isinstance(r.get("os_arch"), str) or not r.get("os_arch"):
+                errors.append(f"compat {r.get('repo')}: os_arch missing")
+            etc = r.get("executed_test_count")
+            if etc is not None and (not isinstance(etc, int) or isinstance(etc, bool) or etc < 0):
+                errors.append(f"compat {r.get('repo')}: executed_test_count must be null or non-negative int")
+            if etc is not None and "test" not in str(r.get("command", "")):
+                errors.append(f"compat {r.get('repo')}: executed_test_count without a test command")
+            if r.get("verdict") != "pass" and r.get("failure_stage") not in (
+                    "dependency-resolution", "compiler", "manifest", "probe"):
+                errors.append(f"compat {r.get('repo')}: bad failure_stage {r.get('failure_stage')!r}")
+        # Observations retained per scope key; duplicates are an error,
+        # a different scope is a different observation.
+        obs_keys = [(str(r.get("repo", "")).lower(), r.get("head_sha", ""),
+                     r.get("blood_version", ""), r.get("command", "blood check"),
+                     r.get("subdir", ""), r.get("probe_runner", ""),
+                     r.get("lockfile_state", "unknown")) for r in results]
+        if len(obs_keys) != len(set(obs_keys)):
+            errors.append("compat.yaml duplicate observation keys")
         # No ||true-style downgrading anywhere in CI: failures stay red.
         for wf in (ROOT / ".github/workflows").glob("*.yml"):
             text = wf.read_text(encoding="utf-8")

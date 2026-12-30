@@ -136,6 +136,21 @@ skip 不覆盖旧的真实 pass/fail 判定，我们自己的探针优先补他
 而非手工列表，并设必选层。单项目报告页与徽章列为下一步，
 不半成品上线。
 
+两种报告模式，采纳 samansalari 在
+[anomalyco/blood#4790](https://github.com/anomalyco/blood/issues/4790)
+的建议：**as-shipped** 原样跑已发布 lockfile，依赖解析失败与
+编译器拒绝分开报（`failure_stage`、`reached_source_check` 记录
+编译器是否真正到达源码检查）；**upgrade-trial** 在一次性 checkout
+里 `blood pkg update` 刷新依赖、保存 lockfile diff，再跑
+`blood check` + `blood test`（二进制入口再加 `blood build`），
+作为第二判定，绝不覆盖 as-shipped（A 层必跑，as-shipped 死于
+依赖解析的也跑）。记录带 `lockfile_state`
+（original/regenerated/none）、`os_arch`、`executed_test_count`
+（测不到标 null，绝不编）。观测按 lestercrafton 的 schema 建议
+以（repo、head SHA、Blood 版本、command、subdir、probe_runner、
+lockfile_state）为键保留，一种 scope 的结论不覆盖另一种；
+上方条目展示最新适用的 as-shipped 判定。
+
 ## 官方资源
 
 - [anomalyco/blood](https://github.com/anomalyco/blood) — Blood 语言本体：编译器、标准库、官方包。

@@ -300,7 +300,18 @@ def compat_verdicts():
     f=ROOT/'compat.yaml'
     if not f.exists(): return {}
     doc=yaml.safe_load(f.read_text(encoding='utf-8')) or {}
-    return {r['repo'].lower():r for r in doc.get('results',[])}
+    # Display the latest applicable observation: as-shipped blood
+    # check first (upgrade-trial is a second verdict in compat.yaml,
+    # never the headline), current version before stale, real
+    # verdicts before infra, newest checked_at last tiebreak.
+    best={}
+    for r in doc.get('results',[]):
+        k=r['repo'].lower()
+        rank=(r.get('mode')=='as-shipped', r.get('command')=='blood check',
+              not r.get('stale'), r.get('verdict') in ('pass','fail'),
+              str(r.get('checked_at','')))
+        if k not in best or rank>best[k][0]: best[k]=(rank,r)
+    return {k:v[1] for k,v in best.items()}
 def render(entries,lang,watchlist=()):
     compat=compat_verdicts()
     counts=collections.Counter(e['category'] for e in entries); out=[]

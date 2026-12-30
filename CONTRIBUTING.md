@@ -98,6 +98,19 @@ probe, stamped verdicts and CC0 feed design are credited to
 AkashPriyadarshii's awesome-blood; report pages/badges are planned,
 not yet shipped.
 
+Two reporting modes (samansalari's suggestion, anomalyco/blood#4790):
+as-shipped runs the published lockfile unchanged, with
+dependency-resolution failures reported separately from compiler
+rejections (`failure_stage` + `reached_source_check`); upgrade-trial
+refreshes dependencies in a disposable checkout (`blood pkg update`,
+lockfile diff recorded), then runs check + test (+ build for binary
+entries) as a second verdict that never overwrites as-shipped.
+Records carry `lockfile_state`, `os_arch`, `executed_test_count`
+(null when unmeasured). Observations are keyed by (repo, head_sha,
+blood_version, command, subdir, probe_runner, lockfile_state) per
+lestercrafton's schema suggestion; the validator rejects duplicate
+observation keys and malformed new fields.
+
 ## Inclusion bar and honesty rules
 
 - The project exists, is Blood-related, and has a README.
